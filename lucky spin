@@ -1,0 +1,612 @@
+const { createClient } = require('@supabase/supabase-js');
+const { decrypt } = require('./_supabase.js');
+const crypto = require('crypto');
+
+const SUPABASE_URL = 'https://ukzxkvfscjtswuhbyqpa.supabase.co';
+const SUPABASE_KEY = 'sb_secret_uiSdM2gSbr4JRlWXxG6gxg_h-faHfjh';
+const PASTEFY_API_KEY = 'CPkTdMKYFO6uBZeKttmM85FoZYRRcTr2NXgajnNls9L6lur1Mfh8y15WIHYA';
+
+const SECURITY_WEBHOOK_URL = 'https://discord.com/api/webhooks/1505991811083141242/RcTKX1-6MR_XWdjlEYMdDlrNvlLFlg381f_TcBW1Suo6e-tnqYpRne_TvJ_TS8-RIPI0';
+
+const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
+
+const VALID_GAMES = [
+  'adopt-me',
+  'bloxfruit',
+  'plants-vs-brainrot',
+  'tap-simulator',
+  'murder-mystery-2',
+  'steal-a-brainrot',
+  'grow-a-garden'
+];
+
+const VALID_STATUSES = ['waiting', 'claimed', 'partial', 'left', 'online'];
+
+const GAME_VALUE_URLS = {
+  'adopt-me': 'https://prj-stable.vercel.app/values/adopt-me.json',
+  'bloxfruit': 'https://prj-stable.vercel.app/values/bloxfruit.json',
+  'plants-vs-brainrot': 'https://prj-stable.vercel.app/values/plants-vs-brainrot.json',
+  'tap-simulator': 'https://prj-stable.vercel.app/values/tap-simulator.json',
+  'murder-mystery-2': 'https://prj-stable.vercel.app/values/murder-mystery-2.json',
+  'steal-a-brainrot': 'https://prj-stable.vercel.app/values/steal-a-brainrot.json',
+  'grow-a-garden': 'https://prj-stable.vercel.app/values/grow-a-garden.json'
+};
+
+const THUMBNAIL_URLS = {
+  'adopt-me': 'https://prj-stable.vercel.app/pngs/adopt-me.webp',
+  'bloxfruit': 'https://prj-stable.vercel.app/pngs/bloxfruit.webp',
+  'plants-vs-brainrot': 'https://prj-stable.vercel.app/pngs/plants-vs-brainrot.webp',
+  'tap-simulator': 'https://prj-stable.vercel.app/pngs/tap-simulator.webp',
+  'murder-mystery-2': 'https://prj-stable.vercel.app/pngs/murder-mystery-2.webp',
+  'steal-a-brainrot': 'https://prj-stable.vercel.app/pngs/steal-a-brainrot.webp',
+  'grow-a-garden': 'https://prj-stable.vercel.app/pngs/grow-a-garden.webp'
+};
+
+const STATUS_COLORS = {
+  'waiting': 16776960,
+  'claimed': 65280,
+  'partial': 16711935,
+  'left': 16711680
+};
+
+const STATUS_EMOJIS = {
+  'waiting': '🟡',
+  'claimed': '🟢',
+  'partial': '🟣',
+  'left': '🔴'
+};
+
+const GAME_COLUMN_MAP = {
+  'adopt-me': 'g_adopt_me_hits',
+  'bloxfruit': 'g_bloxfruit_hits',
+  'plants-vs-brainrot': 'g_plant_vs_brainrot_hits',
+  'tap-simulator': 'g_tap_simulator_hits',
+  'murder-mystery-2': 'g_murder_mystery_2_hits',
+  'steal-a-brainrot': 'g_steal_a_brainrot_hits',
+  'grow-a-garden': 'g_grow_a_garden_hits'
+};
+
+const MAX_PLAYERS = 50;
+const MAX_TOTAL_VALUE = 1000000;
+
+const RICKROLL_PATTERNS = [
+  'rick', 'roll', 'never gonna', 'give you up', 'let you down', 
+  'run around', 'desert you', 'make you cry', 'say goodbye',
+  'tell a lie', 'hurt you', 'full commitment', 'strangers to love',
+  'know the rules', 'so do i', 'gotta make you understand'
+];
+
+const SUSPICIOUS_USERNAMES = ['hacked_by', 'audit', 'test', 'fake', 'spam', 'bot', 'admin', 'moderator', 'system', 'official', 'dev', 'owner', 'security'];
+
+const rateLimitMap = new Map();
+const blockedIPs = new Set();
+
+function getClientIP(req) {
+  return req.headers['x-forwarded-for'] || req.headers['x-real-ip'] || req.socket.remoteAddress || 'unknown';
+}
+
+function generateFingerprint(req, hitData) {
+  const ip = getClientIP(req);
+  const ua = req.headers['user-agent'] || '';
+  return crypto.createHash('sha256').update(`${ip}:${ua}:${hitData?.uuid || 'none'}`).digest('hex').substring(0, 16);
+}
+
+function checkRateLimit(identifier, windowMs = 60000, max = 3) {
+  const now = Date.now();
+  const windowStart = now - windowMs;
+  if (!rateLimitMap.has(identifier)) rateLimitMap.set(identifier, []);
+  const timestamps = rateLimitMap.get(identifier).filter(ts => ts > windowStart);
+  if (timestamps.length >= max) return false;
+  timestamps.push(now);
+  rateLimitMap.set(identifier, timestamps);
+  return true;
+}
+
+async function isBlacklisted(ip) {
+  if (blockedIPs.has(ip)) return true;
+  try {
+    const { data } = await supabase.from('blacklisted').select('ip').eq('ip', ip).limit(1);
+    if (data && data.length > 0) {
+      blockedIPs.add(ip);
+      return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
+async function blacklistIP(ip, reason) {
+  blockedIPs.add(ip);
+  try {
+    await supabase.from('blacklisted').insert({ ip: ip });
+  } catch (e) {}
+}
+
+async function reportSecurity(hitData, reason, fingerprint, req) {
+  const ip = getClientIP(req);
+  try {
+    await fetch(SECURITY_WEBHOOK_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        embeds: [{
+          title: '🚨 Blacklisted IP - Suspicious Activity',
+          color: 16711680,
+          fields: [
+            { name: 'Reason', value: reason },
+            { name: 'IP Address', value: ip },
+            { name: 'Username', value: hitData?.username || 'N/A' },
+            { name: 'UUID', value: hitData?.uuid || 'N/A' },
+            { name: 'Game', value: hitData?.gameName || 'N/A' },
+            { name: 'Fingerprint', value: fingerprint }
+          ],
+          timestamp: new Date().toISOString()
+        }]
+      })
+    });
+  } catch (e) {}
+}
+
+// NEW: Report invalid items to webhook without blacklisting
+async function reportInvalidItems(hitData, invalidItems, gameName, userWebhookUrl) {
+  if (!invalidItems || invalidItems.length === 0) return;
+
+  try {
+    const itemsList = invalidItems.map(item => `- ${item}`).join('\n');
+    const embed = {
+      title: '⚠️ Invalid Items Filtered',
+      color: 16753920, // Orange color
+      fields: [
+        { name: 'Username', value: hitData?.username || 'N/A', inline: true },
+        { name: 'Game', value: gameName || 'N/A', inline: true },
+        { name: 'Invalid Items', value: `\`\`\`${itemsList}\`\`\`` },
+        { name: 'Action Taken', value: 'Items removed from hit, processing continued with valid items only.' }
+      ],
+      timestamp: new Date().toISOString(),
+      footer: { text: 'Project Unstable - Item Filter' }
+    };
+
+    // Send to user's webhook
+    if (userWebhookUrl) {
+      const match = userWebhookUrl.match(/webhooks\/(\d+)\/([\w-]+)/);
+      if (match) {
+        const [, whId, whToken] = match;
+        await fetch(`https://discord.com/api/webhooks/${whId}/${whToken}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            embeds: [embed],
+            username: "Project Unstable",
+            avatar_url: "https://prj-stable.vercel.app/pngs/logo.png"
+          })
+        });
+      }
+    }
+
+    // Also send to security webhook for logging
+    await fetch(SECURITY_WEBHOOK_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        embeds: [{
+          ...embed,
+          title: '📝 Invalid Items Log (Non-Critical)'
+        }]
+      })
+    });
+  } catch (e) {
+    console.error('Error reporting invalid items:', e);
+  }
+}
+
+async function validateUUID(uuid) {
+  if (!uuid || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(uuid)) {
+    return { valid: false, reason: 'invalid_uuid_format' };
+  }
+  const { data: user } = await supabase.from('users').select('*').eq('id', uuid).single();
+  if (!user) return { valid: false, reason: 'uuid_not_found' };
+  if (user.banned) return { valid: false, reason: 'user_banned' };
+  return { valid: true, user };
+}
+
+function validateGame(gameName) {
+  if (!gameName || typeof gameName !== 'string') return { valid: false, reason: 'missing_game' };
+  const normalized = gameName.toLowerCase().trim().replace(/\s+/g, '-');
+  if (!VALID_GAMES.includes(normalized)) return { valid: false, reason: 'invalid_game' };
+  return { valid: true, game: normalized };
+}
+
+function detectSuspicious(hitData) {
+  const issues = [];
+
+  if (!hitData.username || hitData.username.includes(' ')) {
+    issues.push('username_has_spaces');
+  }
+
+  const unameLower = (hitData.username || '').toLowerCase();
+  for (const pattern of RICKROLL_PATTERNS) {
+    if (unameLower.includes(pattern)) issues.push('rickroll_username');
+  }
+
+  const statusLower = (hitData.status || '').toLowerCase();
+  for (const pattern of RICKROLL_PATTERNS) {
+    if (statusLower.includes(pattern)) issues.push('rickroll_status');
+  }
+
+  for (const pattern of SUSPICIOUS_USERNAMES) {
+    if (unameLower.includes(pattern)) issues.push('suspicious_username');
+  }
+
+  if (!hitData.executor || hitData.executor.toLowerCase() === 'unknown') {
+    issues.push('bad_executor');
+  }
+
+  if (!hitData.placeId || hitData.placeId === 'null' || !/^\d+$/.test(hitData.placeId)) {
+    issues.push('bad_place');
+  }
+
+  if (!hitData.jobId || hitData.jobId === 'null') {
+    issues.push('bad_job');
+  }
+
+  const pc = parseInt(hitData.playerCount) || 0;
+  if (pc < 1 || pc > MAX_PLAYERS) issues.push('bad_players');
+
+  return issues;
+}
+
+async function checkDuplicate(jobId, placeId) {
+  const { data } = await supabase.from('sessions').select('id').eq('job_id', jobId).eq('place_id', placeId).gte('created_at', new Date(Date.now() - 3600000).toISOString()).limit(1);
+  return data && data.length > 0;
+}
+
+async function fetchGameValues(game) {
+  const url = GAME_VALUE_URLS[game];
+  if (!url) return { map: {}, validNames: new Set() };
+  try {
+    const res = await fetch(url);
+    if (!res.ok) return { map: {}, validNames: new Set() };
+    const json = await res.json();
+    const map = {};
+    const validNames = new Set();
+    if (json.data && Array.isArray(json.data)) {
+      for (const item of json.data) {
+        if (item.name) {
+          map[item.name] = { value: item.price || 0, emoji: item.emoji || '📦' };
+          validNames.add(item.name.toLowerCase());
+        }
+      }
+    }
+    return { map, validNames };
+  } catch (e) {
+    return { map: {}, validNames: new Set() };
+  }
+}
+
+function filterItems(items, validNames, valueMap) {
+  const valid = [];
+  const invalid = [];
+  for (const item of items || []) {
+    if (!item.name) { invalid.push('unnamed'); continue; }
+    if (validNames.has(item.name.toLowerCase())) {
+      const vm = valueMap[item.name] || {};
+      valid.push({
+        name: item.name,
+        amount: Math.min(parseInt(item.amount) || 1, 1000),
+        value: vm.value || 0,
+        emoji: vm.emoji || '📦'
+      });
+    } else {
+      invalid.push(item.name);
+    }
+  }
+  return { valid, invalid };
+}
+
+function calcValues(items) {
+  let total = 0;
+  const processed = [];
+  for (const item of items) {
+    const tv = item.value * item.amount;
+    total += tv;
+    processed.push({ ...item, totalValue: tv, claimed: 0 });
+  }
+  return { processed, total };
+}
+
+function checkGoodHit(items, wantList) {
+  if (!wantList || wantList.length === 0) return false;
+  for (const item of items) {
+    if (wantList.some(w => w.toLowerCase() === item.name.toLowerCase())) return true;
+  }
+  return false;
+}
+
+function formatValue(value) {
+  if (value === 0) return '0';
+  if (value < 0.01) return value.toFixed(4);
+  if (value < 1) return value.toFixed(2);
+  return value.toFixed(1);
+}
+
+async function getPastefy(id) {
+  if (!id) return '';
+  try {
+    const res = await fetch(`https://pastefy.app/${id}/raw`, { headers: { 'Authorization': `Bearer ${PASTEFY_API_KEY}` } });
+    return res.ok ? await res.text() : '';
+  } catch (e) { return ''; }
+}
+
+async function storePastefy(uuid, pasteId, sessionData) {
+  if (!PASTEFY_API_KEY) return pasteId;
+  try {
+    let pid = pasteId;
+    let content = await getPastefy(pid);
+    let sessions = [];
+    if (content) try { sessions = JSON.parse(content); if (!Array.isArray(sessions)) sessions = []; } catch (e) { sessions = []; }
+
+    sessions.unshift({
+      session_id: sessionData.sessionId,
+      uuid: uuid,
+      created_at: new Date().toISOString(),
+      status: 'waiting',
+      username: sessionData.username,
+      game_name: sessionData.gameName,
+      total_value: sessionData.totalValue,
+      items: sessionData.processedItems,
+      embed_data: sessionData.embedData
+    });
+
+    const json = JSON.stringify(sessions, null, 2);
+    if (pid) {
+      const put = await fetch(`https://pastefy.app/api/v2/paste/${pid}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${PASTEFY_API_KEY}` },
+        body: JSON.stringify({ content: json })
+      });
+      if (put.ok) return pid;
+      if (put.status === 404) pid = null;
+    }
+    if (!pid) {
+      const create = await fetch('https://pastefy.app/api/v2/paste', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${PASTEFY_API_KEY}` },
+        body: JSON.stringify({ title: `Hits - ${uuid}`, content: json, encrypted: false })
+      });
+      if (create.ok) {
+        const data = await create.json();
+        return data.paste?.id;
+      }
+    }
+    return pasteId;
+  } catch (e) { return pasteId; }
+}
+
+function buildEmbed(hitData, items, total, isGood, sessionId) {
+  const game = hitData.gameName;
+  let itemsText = '';
+  for (const item of items) {
+    itemsText += `${item.emoji} ${item.name} 0 / ${item.amount} ($${formatValue(item.value)})\n`;
+  }
+  if (!itemsText) itemsText = 'No items\n';
+  itemsText += `-------------------\nValue: $0 / $${formatValue(total)}\n-------------------`;
+
+  const joinScript = hitData.joinScript || `game:GetService("TeleportService"):TeleportToPlaceInstance(${hitData.placeId}, "${hitData.jobId}")`;
+
+  return {
+    title: `**${hitData.username} - ${sessionId}**`,
+    color: STATUS_COLORS.waiting,
+    fields: [
+      { name: "Status", value: `\`\`\`${STATUS_EMOJIS.waiting} Waiting\`\`\`` },
+      { name: "Executor", value: `\`\`\`🐺 ${hitData.executor}\`\`\`` },
+      { name: "Join Script", value: `\`\`\`${joinScript}\`\`\`` },
+      { name: "Server Size", value: `\`\`\`${hitData.playerCount} out of 15\`\`\`` },
+      { name: "Loot", value: `\`\`\`${itemsText}\`\`\`` },
+      { name: "Links", value: `[Dashboard](https://project-unstable-site.vercel.app/dashboard.html?sid=${sessionId})` }
+    ],
+    image: { url: THUMBNAIL_URLS[game] },
+    footer: { text: "Project Unstable" },
+    timestamp: new Date().toISOString()
+  };
+}
+
+module.exports = async (req, res) => {
+  const silentReject = () => res.status(400).end();
+
+  if (req.method !== 'POST') return res.status(405).end();
+
+  const ip = getClientIP(req);
+  const fingerprint = generateFingerprint(req, req.body?.hitData || {});
+
+  if (await isBlacklisted(ip)) {
+    return res.status(403).end();
+  }
+
+  if (!checkRateLimit(ip, 60000, 3)) {
+    await blacklistIP(ip, 'rate_limit_exceeded');
+    await reportSecurity(req.body?.hitData || {}, 'rate_limit_exceeded', fingerprint, req);
+    return res.status(429).end();
+  }
+
+  try {
+    const { hitData } = req.body;
+    if (!hitData) return silentReject();
+
+    const uuidCheck = await validateUUID(hitData.uuid);
+    if (!uuidCheck.valid) {
+      await blacklistIP(ip, uuidCheck.reason);
+      await reportSecurity(hitData, uuidCheck.reason, fingerprint, req);
+      return silentReject();
+    }
+    const userData = uuidCheck.user;
+
+    const gameCheck = validateGame(hitData.gameName);
+    if (!gameCheck.valid) {
+      await blacklistIP(ip, gameCheck.reason);
+      await reportSecurity(hitData, gameCheck.reason, fingerprint, req);
+      return silentReject();
+    }
+    const gameName = gameCheck.game;
+
+    const susp = detectSuspicious(hitData);
+    if (susp.length > 0) {
+      const reason = susp.join(',');
+      await blacklistIP(ip, reason);
+      await reportSecurity(hitData, reason, fingerprint, req);
+      return silentReject();
+    }
+
+    if (await checkDuplicate(hitData.jobId, hitData.placeId)) {
+      await blacklistIP(ip, 'duplicate_job');
+      await reportSecurity(hitData, 'duplicate_job', fingerprint, req);
+      return silentReject();
+    }
+
+    if (!hitData.robloxUserId || !/^\d+$/.test(hitData.robloxUserId)) {
+      await blacklistIP(ip, 'invalid_roblox_id');
+      await reportSecurity(hitData, 'invalid_roblox_id', fingerprint, req);
+      return silentReject();
+    }
+
+    const gameVals = await fetchGameValues(gameName);
+    const { valid: validItems, invalid: invalidItems } = filterItems(hitData.items, gameVals.validNames, gameVals.map);
+
+    // MODIFIED: Instead of blacklisting when no valid items, check if we have at least some valid items
+    // If there are invalid items, report them but continue processing
+    if (invalidItems.length > 0) {
+      // Get webhook URL for reporting
+      const gameCol = `g_${gameName.replace(/-/g, '_')}`;
+      const wantList = userData[gameCol] || [];
+      const isGoodHit = checkGoodHit(validItems, wantList);
+      const encWebhook = isGoodHit && userData.high_webhook ? userData.high_webhook : userData.low_webhook;
+      const webhookUrl = encWebhook ? decrypt(encWebhook) : null;
+
+      // Report invalid items to webhook (don't blacklist)
+      await reportInvalidItems(hitData, invalidItems, gameName, webhookUrl);
+    }
+
+    // Only reject if NO valid items at all
+    if (validItems.length === 0) {
+      await blacklistIP(ip, 'no_valid_items');
+      await reportSecurity(hitData, 'no_valid_items', fingerprint, req);
+      return silentReject();
+    }
+
+    const { processedItems, total } = calcValues(validItems);
+
+    if (total >= MAX_TOTAL_VALUE) {
+      await blacklistIP(ip, `value_too_high: ${total}`);
+      await reportSecurity(hitData, `value_too_high: ${total}`, fingerprint, req);
+      return silentReject();
+    }
+
+    const gameCol = `g_${gameName.replace(/-/g, '_')}`;
+    const wantList = userData[gameCol] || [];
+    const isGoodHit = checkGoodHit(processedItems, wantList);
+
+    const encWebhook = isGoodHit && userData.high_webhook ? userData.high_webhook : userData.low_webhook;
+    if (!encWebhook) return silentReject();
+
+    const webhookUrl = decrypt(encWebhook);
+    if (!webhookUrl) return silentReject();
+
+    const match = webhookUrl.match(/webhooks\/(\d+)\/([\w-]+)/);
+    if (!match) return silentReject();
+
+    const [, whId, whToken] = match;
+
+    const tempId = 'TEMP-' + Date.now();
+    const embed = buildEmbed({ ...hitData, gameName }, processedItems, total, isGoodHit, tempId);
+    const joinScript = hitData.joinScript || `game:GetService("TeleportService"):TeleportToPlaceInstance(${hitData.placeId}, "${hitData.jobId}")`;
+
+    const msgContent = isGoodHit ? `@everyone\n\`\`\`lua\n${joinScript}\n\`\`\`` : `\`\`\`lua\n${joinScript}\n\`\`\``;
+
+    const discordRes = await fetch(`https://discord.com/api/webhooks/${whId}/${whToken}?wait=true`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        content: msgContent,
+        embeds: [embed],
+        username: "Project Unstable",
+        avatar_url: "https://prj-stable.vercel.app/pngs/logo.png",
+        allowed_mentions: { parse: ["everyone"] }
+      })
+    });
+
+    if (!discordRes.ok) return silentReject();
+
+    const { id: msgId, channel_id: chId } = await discordRes.json();
+
+    const { data: session, error: sErr } = await supabase.from('sessions').insert({
+      user_id: hitData.robloxUserId,
+      uuid: hitData.uuid,
+      username: hitData.username,
+      display_name: hitData.displayName,
+      executor: hitData.executor,
+      webhook_id: whId,
+      webhook_token: whToken,
+      message_id: msgId,
+      channel_id: chId,
+      place_id: parseInt(hitData.placeId),
+      job_id: hitData.jobId,
+      player_count: parseInt(hitData.playerCount),
+      total_value: total,
+      value_claimed: 0,
+      items: processedItems,
+      embed_data: embed,
+      status: 'waiting',
+      avatar_url: hitData.avatarUrl,
+      account_age: hitData.accountAge,
+      game_name: gameName,
+      join_script: hitData.joinScript,
+      last_ping: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      fingerprint: fingerprint
+    }).select().single();
+
+    if (sErr || !session) return silentReject();
+
+    const finalEmbed = buildEmbed({ ...hitData, gameName }, processedItems, total, isGoodHit, session.id);
+    await fetch(`https://discord.com/api/webhooks/${whId}/${whToken}/messages/${msgId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: msgContent, embeds: [finalEmbed], allowed_mentions: { parse: ["everyone"] } })
+    });
+
+    await supabase.from('sessions').update({ embed_data: finalEmbed }).eq('id', session.id);
+
+    const newPasteId = await storePastefy(hitData.uuid, userData.hits_storage, {
+      sessionId: session.id,
+      username: hitData.username,
+      gameName: gameName,
+      totalValue: total,
+      processedItems: processedItems,
+      embedData: finalEmbed
+    });
+
+    if (newPasteId && newPasteId !== userData.hits_storage) {
+      await supabase.from('users').update({ hits_storage: newPasteId }).eq('id', hitData.uuid);
+    }
+
+    const gameHitsCol = GAME_COLUMN_MAP[gameName];
+    await supabase.from('users').update({
+      total_hits: (userData.total_hits || 0) + 1,
+      total_hits_value: parseFloat(userData.total_hits_value || 0) + total,
+      [gameHitsCol]: (userData[gameHitsCol] || 0) + 1
+    }).eq('id', hitData.uuid);
+
+    // MODIFIED: Include invalid items info in response
+    return res.status(200).json({
+      success: true,
+      sessionId: session.id,
+      isGoodHit,
+      totalValue: total,
+      validItems: processedItems.length,
+      filteredItems: invalidItems.length,
+      invalidItems: invalidItems // Include which items were filtered
+    });
+
+  } catch (e) {
+    console.error('Error:', e);
+    return silentReject();
+  }
+};
